@@ -304,3 +304,31 @@ test("normalizes foreign tool call ids and drops foreign reasoning before replay
   assert.equal((frames[2]?.message.content[0] as { tool_use_id: string }).tool_use_id, toolUse[1]!.id);
   assert.deepEqual(messages, original);
 });
+
+test("drops empty user text blocks so no cache breakpoint lands on one", () => {
+  const assistant: AssistantMessage = {
+    role: "assistant",
+    api: "test",
+    provider: "claude-code",
+    model: "sonnet",
+    content: [{ type: "toolCall", id: "t1", name: "edit", arguments: { path: "a" } }],
+    usage,
+    stopReason: "toolUse",
+    timestamp: 1,
+  };
+  const frames = prepareFrames([
+    { role: "user", content: "edit a", timestamp: 0 },
+    assistant,
+    { role: "toolResult", toolCallId: "t1", toolName: "edit", content: [{ type: "text", text: "done" }], isError: false, timestamp: 2 },
+    // An extension custom message with empty content, as pi's convertToLlm passes it on.
+    { role: "user", content: [{ type: "text", text: "" }], timestamp: 3 },
+  ] as Message[]);
+  const final = frames.at(-1)!.message.content as Array<Record<string, unknown>>;
+  assert.equal(final.length, 1);
+  assert.equal(final[0]!.type, "tool_result");
+  for (const frame of frames) {
+    for (const block of frame.message.content as Array<Record<string, unknown>>) {
+      if (block.type === "text") assert.notEqual(block.text, "");
+    }
+  }
+});

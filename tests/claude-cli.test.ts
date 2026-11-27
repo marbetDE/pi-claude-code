@@ -4,7 +4,7 @@ import { chmod, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promi
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { isRetryableAssistantError, type AssistantMessage } from "@earendil-works/pi-ai";
+import { isRetryableAssistantError, type AssistantMessage, type Message } from "@earendil-works/pi-ai";
 import {
   cachedClaudeProcessCount,
   closeClaudeProcesses,
@@ -15,6 +15,7 @@ import {
 } from "../src/claude-cli.ts";
 import type { NativeFrame } from "../src/native-types.ts";
 import { createClaudeCodeProvider } from "../src/provider.ts";
+import { prepareFrames } from "../src/transcript.ts";
 
 type Block = Record<string, unknown>;
 type WireMessage = { role: string; content: unknown };
@@ -214,6 +215,56 @@ test("moves a breakpoint on a dropped reminder to the canonical tail", () => {
     framesFor([{ role: "user", content: [text("inspect")] }]),
   );
   assert.deepEqual(rewritten[0]?.content, [{ ...text("inspect"), cache_control: marker }]);
+});
+
+test("puts no breakpoint on an empty text block from an extension message", () => {
+  // pi turns a custom message with content "" into a user message with one empty text block.
+  const usage = { input: 1, output: 1, cacheRead: 0, cacheWrite: 0, totalTokens: 2, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } };
+  const toolCall: AssistantMessage = {
+    role: "assistant", api: "test", provider: "claude-code", model: "sonnet",
+    content: [{ type: "toolCall", id: "t1", name: "edit", arguments: { path: "a" } }],
+    usage, stopReason: "toolUse", timestamp: 1,
+  };
+  const image = { type: "image", data: "aGk=", mimeType: "image/png" } as const;
+  const history = [
+    { role: "user", content: [{ type: "text", text: "" }, { type: "text", text: "edit a" }, image], timestamp: 0 },
+    toolCall,
+    { role: "toolResult", toolCallId: "t1", toolName: "edit", content: [{ type: "text", text: "done\nLSP diagnostics" }], isError: false, timestamp: 2 },
+    { role: "user", content: [{ type: "text", text: "" }], timestamp: 3 },
+  ] as Message[];
+  const frames = prepareFrames(history);
+  // What Claude Code sends back: the prepared frames, its breakpoint on the last block.
+  const wire: WireMessage[] = frames.map((frame) => ({ role: frame.type, content: structuredClone(frame.message.content) }));
+  const last = wire.at(-1)!.content as Block[];
+  last[last.length - 1] = { ...last.at(-1)!, cache_control: { type: "ephemeral", ttl: "1h" } };
+  const rewritten = rewrite(wire, frames);
+
+  assert.equal(rewritten.length, 3);
+  assert.deepEqual(withoutMarkers(rewritten[0]!.content), [text("edit a"), { type: "image", source: { type: "base64", media_type: "image/png", data: "aGk=" } }]);
+  const final = rewritten.at(-1)!.content as Block[];
+  assert.equal(final.length, 1);
+  assert.equal(final[0]!.type, "tool_result");
+  assert.equal(final[0]!.tool_use_id, "t1");
+  assert.equal(final[0]!.content, "done\nLSP diagnostics");
+  assert.deepEqual(final[0]!.cache_control, { type: "ephemeral", ttl: "1h" });
+  const empties = JSON.stringify(rewritten).match(/"type":"text","text":""/g);
+  assert.equal(empties, null);
+});
+
+test("refuses a history whose only tail after an assistant is an empty extension message", () => {
+  const usage = { input: 1, output: 1, cacheRead: 0, cacheWrite: 0, totalTokens: 2, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } };
+  const reply: AssistantMessage = {
+    role: "assistant", api: "test", provider: "claude-code", model: "sonnet",
+    content: [{ type: "text", text: "ok" }], usage, stopReason: "stop", timestamp: 1,
+  };
+  assert.throws(
+    () => prepareFrames([
+      { role: "user", content: "hi", timestamp: 0 },
+      reply,
+      { role: "user", content: [{ type: "text", text: "" }], timestamp: 2 },
+    ] as Message[]),
+    /must end in a non-empty user or tool-result message/,
+  );
 });
 
 test("refuses requests that do not line up with Pi's history", () => {
