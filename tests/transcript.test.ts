@@ -332,3 +332,96 @@ test("drops empty user text blocks so no cache breakpoint lands on one", () => {
     }
   }
 });
+
+test("drops aborted and errored assistant turns and orphaned tool results referencing only dropped calls", () => {
+  const model = { id: "sonnet", api: "claude-code", provider: "claude-code", input: ["text"] } as unknown as Model<any>;
+  const turn = (id: string, stopReason: AssistantMessage["stopReason"]): AssistantMessage => ({
+    role: "assistant",
+    api: "claude-code",
+    provider: "claude-code",
+    model: "sonnet",
+    content: [{ type: "toolCall", id, name: "read", arguments: { path: "a" } }],
+    usage,
+    stopReason,
+    timestamp: 1,
+  });
+  const resultFor = (toolCallId: string, text: string): Message => ({
+    role: "toolResult",
+    toolCallId,
+    toolName: "read",
+    content: [{ type: "text", text }],
+    isError: false,
+    timestamp: 2,
+  });
+  const messages: Message[] = [
+    { role: "user", content: "go", timestamp: 0 },
+    turn("aborted_call", "aborted"),
+    resultFor("aborted_call", "late result"),
+    turn("errored_call", "error"),
+    turn("reused_call", "aborted"),
+    turn("reused_call", "toolUse"),
+    resultFor("reused_call", "kept result"),
+    { role: "user", content: "continue", timestamp: 3 },
+  ];
+
+  const prepared = prepareMessages(messages, model);
+  assert.deepEqual(
+    prepared.map((message) => message.role),
+    ["user", "assistant", "toolResult", "user"],
+  );
+  const framesFromPrepared = prepareFrames(prepared);
+  assert.deepEqual(
+    framesFromPrepared.map((frame) => frame.type),
+    ["user", "assistant", "user"],
+  );
+  const serialized = JSON.stringify(framesFromPrepared);
+  assert.equal(serialized.includes("aborted_call"), false);
+  assert.equal(serialized.includes("late result"), false);
+  assert.equal(serialized.includes("errored_call"), false);
+  assert.equal(serialized.includes("kept result"), true);
+
+  // Direct prepareFrames callers also drop failed turns and orphaned results.
+  const directFrames = prepareFrames(messages);
+  assert.deepEqual(directFrames, framesFromPrepared);
+});
+
+test("answers orphaned tool calls on surviving turns and holds intervening system messages", () => {
+  const model = { id: "sonnet", api: "claude-code", provider: "claude-code", input: ["text"] } as unknown as Model<any>;
+  const assistant = (id: string): AssistantMessage => ({
+    role: "assistant",
+    api: "claude-code",
+    provider: "claude-code",
+    model: "sonnet",
+    content: [{ type: "toolCall", id, name: "read", arguments: { path: "a" } }],
+    usage,
+    stopReason: "toolUse",
+    timestamp: 1,
+  });
+  const messages: Message[] = [
+    { role: "user", content: "go", timestamp: 0 },
+    assistant("orphan"),
+    { role: "user", content: "never mind", timestamp: 2 },
+    assistant("t1"),
+    { role: "system", content: "update", timestamp: 3 },
+    { role: "toolResult", toolCallId: "t1", toolName: "read", content: [{ type: "text", text: "A" }], isError: false, timestamp: 4 },
+    { role: "user", content: "done", timestamp: 5 },
+  ];
+
+  const prepared = prepareMessages(messages, model);
+  assert.deepEqual(
+    prepared.map((message) => message.role),
+    ["user", "assistant", "toolResult", "user", "assistant", "toolResult", "system", "user"],
+  );
+  const synthetic = prepared[2] as { toolCallId: string; isError: boolean; content: Array<{ text: string }> };
+  assert.equal(synthetic.toolCallId, "orphan");
+  assert.equal(synthetic.isError, true);
+  assert.equal(synthetic.content[0]?.text, "No result provided");
+  assert.equal((prepared[5] as { toolCallId: string; isError: boolean }).toolCallId, "t1");
+  assert.equal((prepared[5] as { isError: boolean }).isError, false);
+
+  const frames = prepareFrames(prepared);
+  assert.deepEqual(
+    frames.map((frame) => frame.type),
+    ["user", "assistant", "user", "assistant", "user"],
+  );
+});

@@ -11,6 +11,7 @@ import {
   type SystemMessage,
   type TextContent,
   type Tool,
+  type ToolCall,
   type ToolResultMessage,
 } from "@earendil-works/pi-ai";
 import { supportsAdaptiveThinking, supportsDisabledThinking } from "./model-catalog.ts";
@@ -58,9 +59,86 @@ function nativeToolUseId(id: string): string {
   return id.replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, 64);
 }
 
+function isFailedAssistantTurn(message: Message): message is AssistantMessage {
+  return message.role === "assistant" && (message.stopReason === "error" || message.stopReason === "aborted");
+}
+
+function assistantToolCalls(message: AssistantMessage): ToolCall[] {
+  return message.content.filter((block): block is ToolCall => block.type === "toolCall");
+}
+
+function sanitizeTranscriptTurns(transformed: Message[]): Message[] {
+  const result: Message[] = [];
+  const droppedCallIds = new Set<string>();
+  const survivingCallIds = new Set<string>();
+  let pendingToolCalls: ToolCall[] = [];
+  let existingToolResultIds = new Set<string>();
+  const heldSystemMessages: Message[] = [];
+
+  const closePendingToolCalls = () => {
+    if (pendingToolCalls.length > 0) {
+      for (const tc of pendingToolCalls) {
+        if (!existingToolResultIds.has(tc.id)) {
+          result.push({
+            role: "toolResult",
+            toolCallId: tc.id,
+            toolName: tc.name,
+            content: [{ type: "text", text: "No result provided" }],
+            isError: true,
+            timestamp: Date.now(),
+          });
+        }
+      }
+      pendingToolCalls = [];
+      existingToolResultIds = new Set();
+    }
+    result.push(...heldSystemMessages);
+    heldSystemMessages.length = 0;
+  };
+
+  for (const msg of transformed) {
+    if (msg.role === "assistant") {
+      closePendingToolCalls();
+      if (isFailedAssistantTurn(msg)) {
+        for (const tc of assistantToolCalls(msg)) {
+          if (!survivingCallIds.has(tc.id)) droppedCallIds.add(tc.id);
+        }
+        continue;
+      }
+      const toolCalls = assistantToolCalls(msg);
+      for (const tc of toolCalls) {
+        droppedCallIds.delete(tc.id);
+        survivingCallIds.add(tc.id);
+      }
+      if (toolCalls.length > 0) {
+        pendingToolCalls = toolCalls;
+        existingToolResultIds = new Set();
+      }
+      result.push(msg);
+    } else if (msg.role === "toolResult") {
+      if (droppedCallIds.has(msg.toolCallId)) continue;
+      existingToolResultIds.add(msg.toolCallId);
+      result.push(msg);
+    } else if (msg.role === "system") {
+      if (pendingToolCalls.length > 0) {
+        heldSystemMessages.push(msg);
+      } else {
+        result.push(msg);
+      }
+    } else if (msg.role === "user") {
+      closePendingToolCalls();
+      result.push(msg);
+    } else {
+      result.push(msg);
+    }
+  }
+  closePendingToolCalls();
+  return result;
+}
+
 export function prepareMessages(messages: Message[], model: Model<any>): Message[] {
   const toolCallIds = new Map<string, string>();
-  return messages.map((message) => {
+  const normalized = messages.map((message): Message => {
     if (message.role === "toolResult") {
       const id = toolCallIds.get(message.toolCallId);
       return id && id !== message.toolCallId ? { ...message, toolCallId: id } : message;
@@ -86,6 +164,7 @@ export function prepareMessages(messages: Message[], model: Model<any>): Message
       }),
     };
   });
+  return sanitizeTranscriptTurns(normalized);
 }
 
 function clone<T>(value: T): T {
@@ -206,6 +285,8 @@ function assistantContent(message: AssistantMessage): NativeContentBlock[] {
 
 export function prepareFrames(messages: Message[]): NativeFrame[] {
   const frames: NativeFrame[] = [];
+  const droppedCallIds = new Set<string>();
+  const survivingCallIds = new Set<string>();
 
   for (const message of messages) {
     if (message.role === "system") continue;
@@ -217,9 +298,20 @@ export function prepareFrames(messages: Message[]): NativeFrame[] {
       role = "user";
       blocks = userContent(message.content);
     } else if (message.role === "assistant") {
+      if (isFailedAssistantTurn(message)) {
+        for (const tc of assistantToolCalls(message)) {
+          if (!survivingCallIds.has(tc.id)) droppedCallIds.add(tc.id);
+        }
+        continue;
+      }
+      for (const tc of assistantToolCalls(message)) {
+        droppedCallIds.delete(tc.id);
+        survivingCallIds.add(tc.id);
+      }
       role = "assistant";
       blocks = assistantContent(message);
     } else {
+      if (droppedCallIds.has(message.toolCallId)) continue;
       role = "user";
       blocks = [
         {
